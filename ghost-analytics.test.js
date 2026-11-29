@@ -173,7 +173,7 @@ test('GhostAnalytics isolates storage keys from Practice PB and aggregates accur
   assert.equal(storage.getItem('keyrush-best-wpm'), '99');
 });
 
-test('GhostAnalytics recovers safely from corrupted storage and caps history', () => {
+test('GhostAnalytics recovers safely from corrupted storage and preserves cumulative totals past 20 races', () => {
   const storage = createStorage({
     [GhostAnalytics.GHOST_BEST_WPM_KEY]: 'not-a-number',
     [GhostAnalytics.GHOST_HISTORY_KEY]: '{broken-json'
@@ -182,18 +182,31 @@ test('GhostAnalytics recovers safely from corrupted storage and caps history', (
   assert.equal(initial.bestWpm, 0);
   assert.equal(initial.totalRaces, 0);
 
-  for (let i = 1; i <= 25; i++) {
+  // Record 5 races at 20 WPM, then 20 races at 60 WPM (25 completed races total)
+  for (let i = 0; i < 5; i++) {
     GhostAnalytics.recordGhostRace(storage, {
-      wpm: 30 + i,
+      wpm: 20,
       accuracy: 95,
-      score: 85,
+      score: 80,
       difficulty: 'beginner',
       outcome: 'YOU WIN!'
     });
   }
-  const capped = GhostAnalytics.loadGhostAnalytics(storage);
-  assert.equal(capped.totalRaces, GhostAnalytics.MAX_HISTORY_ENTRIES);
-  assert.equal(capped.bestWpm, 55);
+  for (let i = 0; i < 20; i++) {
+    GhostAnalytics.recordGhostRace(storage, {
+      wpm: 60,
+      accuracy: 98,
+      score: 92,
+      difficulty: 'intermediate',
+      outcome: 'YOU WIN!'
+    });
+  }
+
+  const cumulative = GhostAnalytics.loadGhostAnalytics(storage);
+  assert.equal(cumulative.history.length, GhostAnalytics.MAX_HISTORY_ENTRIES);
+  assert.equal(cumulative.totalRaces, 25);
+  assert.equal(cumulative.averageWpm, 52); // (5*20 + 20*60) / 25 = 52.0
+  assert.equal(cumulative.bestWpm, 60);
 });
 
 test('Ghost Mode integration: records completed races once, ignores mid-race resets, and persists across new races', async () => {

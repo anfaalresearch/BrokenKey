@@ -3,6 +3,8 @@
 
   const GHOST_BEST_WPM_KEY = "keyrush-ghost-best-wpm";
   const GHOST_BEST_ACCURACY_KEY = "keyrush-ghost-best-accuracy";
+  const GHOST_TOTAL_RACES_KEY = "keyrush-ghost-total-races";
+  const GHOST_TOTAL_WPM_KEY = "keyrush-ghost-total-wpm";
   const GHOST_HISTORY_KEY = "keyrush-ghost-race-history";
   const MAX_HISTORY_ENTRIES = 20;
 
@@ -77,14 +79,32 @@
     }
   }
 
-  function computeAnalyticsSummary(history, storedBestWpm = 0, storedBestAccuracy = 0) {
+  function computeAnalyticsSummary(
+    history,
+    storedBestWpm = 0,
+    storedBestAccuracy = 0,
+    storedTotalRaces = null,
+    storedTotalWpm = null
+  ) {
     const cleanHistory = Array.isArray(history)
       ? history.map(sanitizeRaceEntry).filter(Boolean)
       : [];
 
-    const totalRaces = cleanHistory.length;
+    const historyRaces = cleanHistory.length;
     const historyMaxWpm = cleanHistory.reduce((max, item) => Math.max(max, item.wpm), 0);
     const historyMaxAccuracy = cleanHistory.reduce((max, item) => Math.max(max, item.accuracy), 0);
+    const historyWpmSum = cleanHistory.reduce((sum, item) => sum + item.wpm, 0);
+
+    const parsedTotalRaces = storedTotalRaces === null
+      ? historyRaces
+      : Math.round(sanitizeNumber(storedTotalRaces, 0));
+    const totalRaces = Math.max(parsedTotalRaces, historyRaces);
+
+    const useStoredSum =
+      storedTotalWpm !== null && parsedTotalRaces >= historyRaces && totalRaces > 0;
+    const totalWpmSum = useStoredSum
+      ? sanitizeNumber(storedTotalWpm, historyWpmSum)
+      : historyWpmSum;
 
     const bestWpm = Math.max(sanitizeNumber(storedBestWpm, 0), historyMaxWpm);
     const bestAccuracy = Math.min(
@@ -92,8 +112,7 @@
       Math.max(sanitizeNumber(storedBestAccuracy, 0), historyMaxAccuracy)
     );
 
-    const totalWpm = cleanHistory.reduce((sum, item) => sum + item.wpm, 0);
-    const averageWpm = totalRaces > 0 ? Math.round((totalWpm / totalRaces) * 10) / 10 : 0;
+    const averageWpm = totalRaces > 0 ? Math.round((totalWpmSum / totalRaces) * 10) / 10 : 0;
     const wins = cleanHistory.filter((item) => item.outcome === "YOU WIN!").length;
 
     return {
@@ -101,6 +120,7 @@
       bestAccuracy: Math.round(bestAccuracy * 10) / 10,
       averageWpm,
       totalRaces,
+      totalWpmSum,
       wins,
       history: cleanHistory,
     };
@@ -109,8 +129,16 @@
   function loadGhostAnalytics(storage) {
     const storedBestWpm = sanitizeNumber(safeGetItem(storage, GHOST_BEST_WPM_KEY), 0);
     const storedBestAccuracy = sanitizeNumber(safeGetItem(storage, GHOST_BEST_ACCURACY_KEY), 0);
+    const rawTotalRaces = safeGetItem(storage, GHOST_TOTAL_RACES_KEY);
+    const rawTotalWpm = safeGetItem(storage, GHOST_TOTAL_WPM_KEY);
     const history = parseHistory(safeGetItem(storage, GHOST_HISTORY_KEY));
-    return computeAnalyticsSummary(history, storedBestWpm, storedBestAccuracy);
+    return computeAnalyticsSummary(
+      history,
+      storedBestWpm,
+      storedBestAccuracy,
+      rawTotalRaces === null ? null : sanitizeNumber(rawTotalRaces, 0),
+      rawTotalWpm === null ? null : sanitizeNumber(rawTotalWpm, 0)
+    );
   }
 
   function recordGhostRace(storage, entry) {
@@ -121,6 +149,8 @@
 
     const previous = loadGhostAnalytics(storage);
     const nextHistory = previous.history.concat(cleanEntry).slice(-MAX_HISTORY_ENTRIES);
+    const nextTotalRaces = previous.totalRaces + 1;
+    const nextTotalWpmSum = previous.totalWpmSum + cleanEntry.wpm;
     const isNewBestWpm = cleanEntry.wpm > previous.bestWpm && cleanEntry.wpm > 0;
 
     const nextBestWpm = Math.max(previous.bestWpm, cleanEntry.wpm);
@@ -128,22 +158,34 @@
 
     safeSetItem(storage, GHOST_BEST_WPM_KEY, nextBestWpm);
     safeSetItem(storage, GHOST_BEST_ACCURACY_KEY, nextBestAccuracy);
+    safeSetItem(storage, GHOST_TOTAL_RACES_KEY, nextTotalRaces);
+    safeSetItem(storage, GHOST_TOTAL_WPM_KEY, nextTotalWpmSum);
     safeSetItem(storage, GHOST_HISTORY_KEY, JSON.stringify(nextHistory));
 
-    const summary = computeAnalyticsSummary(nextHistory, nextBestWpm, nextBestAccuracy);
+    const summary = computeAnalyticsSummary(
+      nextHistory,
+      nextBestWpm,
+      nextBestAccuracy,
+      nextTotalRaces,
+      nextTotalWpmSum
+    );
     return Object.assign(summary, { isNewBestWpm });
   }
 
   function clearGhostAnalytics(storage) {
     safeRemoveItem(storage, GHOST_BEST_WPM_KEY);
     safeRemoveItem(storage, GHOST_BEST_ACCURACY_KEY);
+    safeRemoveItem(storage, GHOST_TOTAL_RACES_KEY);
+    safeRemoveItem(storage, GHOST_TOTAL_WPM_KEY);
     safeRemoveItem(storage, GHOST_HISTORY_KEY);
-    return computeAnalyticsSummary([], 0, 0);
+    return computeAnalyticsSummary([], 0, 0, 0, 0);
   }
 
   const api = {
     GHOST_BEST_WPM_KEY,
     GHOST_BEST_ACCURACY_KEY,
+    GHOST_TOTAL_RACES_KEY,
+    GHOST_TOTAL_WPM_KEY,
     GHOST_HISTORY_KEY,
     MAX_HISTORY_ENTRIES,
     computeAnalyticsSummary,
