@@ -1,4 +1,8 @@
 const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
+const VaultAPI = (typeof window !== 'undefined' && window.KeyRushVault)
+  ? window.KeyRushVault
+  : (typeof require === 'function' && typeof module !== 'undefined' ? require('./vault-consistency.js') : null);
+const vaultDB = VaultAPI ? VaultAPI.createVaultDB() : null;
 // KeyRush — Modern Typing Speed Test & Performance Analytics.
 const passages = [
   "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump!",
@@ -15,6 +19,7 @@ const passageEl = $('passage'),
   wpmEl = $('wpm'),
   accuracyEl = $('accuracy'),
   mistakesEl = $('mistakes'),
+  consistencyEl = $('consistency'),
   bestEl = $('best'),
   resultEl = $('result'),
   startBtn = $('start-btn'),
@@ -22,6 +27,11 @@ const passageEl = $('passage'),
   resetBtn = $('reset-btn'),
   nextBtn = $('next-btn'),
   replayBtn = $('replay-btn'),
+  shareChallengeBtn = $('share-challenge-btn'),
+  challengeBannerEl = $('challenge-banner'),
+  challengeTargetTextEl = $('challenge-target-text'),
+  challengeSplitEl = $('challenge-split'),
+  exitChallengeBtn = $('exit-challenge-btn'),
   statusEl = $('status-label'),
   themeBtn = $('theme-btn'),
   ghostBtn = $('ghost-btn'),
@@ -59,6 +69,15 @@ let keyMistakes = {};
 let keySubstitutions = {};
 let lastTrackedKeydownPos = -1;
 let lastProcessedLength = 0;
+
+// Vault, Consistency & Peer Challenge State (Issue #51)
+let keystrokeTimestamps = [];
+let challengeKeyframes = [];
+let lastKeyframeElapsed = -250;
+let activeChallenge = null;
+let challengeGhostIndex = -1;
+let challengeGhostTimer = null;
+let lastCompletedChallengePayload = null;
 
 function resolvePhysicalKey(code, key = '') {
   if (code) {
@@ -280,13 +299,16 @@ let isCustomPassage = false;
 let customPassageText = '';
 
 function loadPassage() {
-  if (isCustomPassage && customPassageText) {
+  if (activeChallenge && activeChallenge.resolvedPassage) {
+    currentPassage = activeChallenge.resolvedPassage;
+  } else if (isCustomPassage && customPassageText) {
     currentPassage = customPassageText;
   } else {
     currentPassage = passages[Math.floor(Math.random() * passages.length)];
   }
   charIndex = 0;
   charStates = new Array(currentPassage.length).fill('');
+  challengeGhostIndex = activeChallenge ? 0 : -1;
   if (inputEl) {
     inputEl.value = '';
     inputEl.maxLength = currentPassage.length;
@@ -301,6 +323,7 @@ function renderPassage() {
     if (charStates[i] === 'correct') cls += ' correct';
     if (charStates[i] === 'wrong') cls += ' wrong';
     if (i === charIndex && isTyping) cls += ' current';
+    if (activeChallenge && i === challengeGhostIndex) cls += ' challenge-ghost';
     html += `<span class="${cls}">${escapeHTML(currentPassage[i])}</span>`;
   }
   passageEl.innerHTML = html;
@@ -333,6 +356,9 @@ function handleKeyDown(event) {
   if (event.key.length > 1 && event.key !== 'Enter') return;
 
   if (!isTyping || !currentPassage) return;
+  if (!isLearningSession) {
+    keystrokeTimestamps.push(Date.now());
+  }
   const currentPos = (inputEl && typeof inputEl.selectionStart === 'number')
     ? inputEl.selectionStart
     : inputEl.value.length;
@@ -420,14 +446,24 @@ function handleInput(event) {
   renderPassage();
   updateStats();
 
-  if (isTyping && !isLearningSession && startTime && typeof sessionReplayEvents !== 'undefined') {
-    sessionReplayEvents.push({
-      t: Date.now() - startTime,
-      val: typed,
-      cursor: (inputEl && inputEl.selectionStart !== undefined) ? inputEl.selectionStart : typed.length,
-      wpm: calculateWPM(),
-      errors: mistakes
-    });
+  if (isTyping && !isLearningSession && startTime) {
+    const elapsedNow = Date.now() - startTime;
+    if (!wasPasted && keystrokeTimestamps.length === 0) {
+      keystrokeTimestamps.push(Date.now());
+    }
+    if (elapsedNow - lastKeyframeElapsed >= 200 || charIndex >= currentPassage.length) {
+      challengeKeyframes.push([elapsedNow, charIndex]);
+      lastKeyframeElapsed = elapsedNow;
+    }
+    if (typeof sessionReplayEvents !== 'undefined') {
+      sessionReplayEvents.push({
+        t: elapsedNow,
+        val: typed,
+        cursor: (inputEl && inputEl.selectionStart !== undefined) ? inputEl.selectionStart : typed.length,
+        wpm: calculateWPM(),
+        errors: mistakes
+      });
+    }
   }
 
   const isPassageComplete = charIndex === currentPassage.length && charStates[currentPassage.length - 1] === 'correct';
@@ -466,10 +502,61 @@ function calculateAccuracy() {
   return Math.max(0, Math.min(100, rawAccuracy));
 }
 
+function getCurrentConsistency() {
+  if (!VaultAPI) {
+    return { score: 100, meanIki: 0, stdDev: 0, cv: 0, sampleCount: 0, anomalous: false };
+  }
+  return VaultAPI.calculateConsistency(keystrokeTimestamps);
+}
+
+function stopChallengeGhostLoop() {
+  if (challengeGhostTimer) {
+    clearInterval(challengeGhostTimer);
+    challengeGhostTimer = null;
+  }
+}
+
+function updateChallengeGhost() {
+  if (!activeChallenge || !VaultAPI || !isTyping || !startTime) return;
+  const elapsedMs = Date.now() - startTime;
+  const ghostState = VaultAPI.getGhostCursorAt(activeChallenge, elapsedMs);
+  const maxIdx = Math.max(0, currentPassage.length - 1);
+  const nextGhostIdx = Math.min(maxIdx, Math.max(0, ghostState.charPos));
+  if (nextGhostIdx !== challengeGhostIndex) {
+    challengeGhostIndex = nextGhostIdx;
+    renderPassage();
+  }
+
+  if (challengeSplitEl) {
+    const diffChars = charIndex - ghostState.charPos;
+    const cps = Math.max(1, (activeChallenge.wpm * 5) / 60);
+    const splitSec = diffChars / cps;
+    if (Math.abs(splitSec) < 0.15) {
+      challengeSplitEl.textContent = 'ON PACE';
+      challengeSplitEl.className = 'challenge-split pace-even';
+    } else if (splitSec > 0) {
+      challengeSplitEl.textContent = `+${splitSec.toFixed(1)}s AHEAD`;
+      challengeSplitEl.className = 'challenge-split pace-ahead';
+    } else {
+      challengeSplitEl.textContent = `${splitSec.toFixed(1)}s BEHIND`;
+      challengeSplitEl.className = 'challenge-split pace-behind';
+    }
+  }
+}
+
+function startChallengeGhostLoop() {
+  stopChallengeGhostLoop();
+  if (!activeChallenge) return;
+  challengeGhostIndex = 0;
+  renderPassage();
+  challengeGhostTimer = setInterval(updateChallengeGhost, 100);
+}
+
 function updateStats() {
   if (wpmEl) wpmEl.textContent = calculateWPM();
   if (accuracyEl) accuracyEl.textContent = `${calculateAccuracy()}%`;
   if (mistakesEl) mistakesEl.textContent = mistakes;
+  if (consistencyEl) consistencyEl.textContent = `${getCurrentConsistency().score}%`;
   if (timeEl) {
     if (isLearningSession) timeEl.textContent = 'UNTIMED';
     else timeEl.innerHTML = `${timeLeft}<span class="unit">s</span>`;
@@ -490,16 +577,25 @@ function startTest() {
 
 function startTimer() {
   clearInterval(timer);
+  stopChallengeGhostLoop();
   isTyping = true;
   startTime = Date.now();
+  keystrokeTimestamps = [];
+  challengeKeyframes = [[0, 0]];
+  lastKeyframeElapsed = 0;
+  lastCompletedChallengePayload = null;
   timeLeft = timeLimit === 0 ? 0 : timeLimit;
   sessionReplayEvents = isLearningSession ? [] : [{ t: 0, val: '', cursor: 0, wpm: 0, errors: 0 }];
   if (replayBtn) replayBtn.classList.add('hidden');
+  if (shareChallengeBtn) shareChallengeBtn.classList.add('hidden');
   if (stopBtn) stopBtn.classList.add('hidden');
   if (!isLearningSession && stopBtn) stopBtn.classList.remove('hidden');
   statusEl.textContent = isLearningSession ? 'LEARNING IN PROGRESS' : (timeLimit === 0 ? 'FREE RUN (UNTIMED)' : 'TEST IN PROGRESS');
   wpmHistory = [{ time: 0, wpm: 0 }];
   drawGraph();
+  if (!isLearningSession && activeChallenge) {
+    startChallengeGhostLoop();
+  }
 
   // Learn Mode reuses the input engine but intentionally has no countdown or replay capture.
   if (isLearningSession) {
@@ -533,6 +629,7 @@ function finishTest() {
   if (testState === 'COMPLETED' || !isTyping) return;
   testState = 'COMPLETED';
   if (timer) clearInterval(timer);
+  stopChallengeGhostLoop();
   clearTimeout(finishTimeout);
   finishTimeout = null;
 
@@ -542,6 +639,7 @@ function finishTest() {
   if (startBtn) startBtn.disabled = false;
   if (stopBtn) stopBtn.classList.add('hidden');
   if (replayBtn) replayBtn.classList.add('hidden');
+  if (shareChallengeBtn) shareChallengeBtn.classList.add('hidden');
   if (typeof closeReplayModal === 'function') closeReplayModal();
 
   statusEl.textContent = isLearningSession ? 'LEARNING PASSAGE COMPLETE' : 'TEST COMPLETE';
@@ -603,20 +701,73 @@ function finishTest() {
   }
 
   lastResultSummary = '';
-  const elapsedSecStr = startTime ? ((Date.now() - startTime) / 1000).toFixed(1) : timeLeft;
+  const elapsedMs = startTime ? Math.max(100, Date.now() - startTime) : Math.max(100, timeLimit * 1000);
+  const elapsedSecStr = startTime ? (elapsedMs / 1000).toFixed(1) : timeLeft;
+  const consistencyResult = getCurrentConsistency();
+  const consistencyTag = ` · ${consistencyResult.score}% consistency`;
   const errorLabel = mistakes === 1 ? 'error' : 'errors';
   const cleanTag = mistakes === 0 ? ' (Clean run)' : '';
+  let challengeOutcomeTag = '';
+  if (activeChallenge) {
+    const beatWpm = finalWPM >= activeChallenge.wpm;
+    challengeOutcomeTag = beatWpm
+      ? ` · BEAT CHALLENGE (${activeChallenge.wpm} WPM)`
+      : ` · TARGET: ${activeChallenge.wpm} WPM`;
+    if (challengeSplitEl) {
+      challengeSplitEl.textContent = beatWpm ? 'CHALLENGE BEATEN' : 'CHALLENGE MISSED';
+      challengeSplitEl.className = beatWpm ? 'challenge-split pace-ahead' : 'challenge-split pace-behind';
+    }
+  }
+
   if (timeLimit === 0) {
     lastResultSummary =
-      `Completed in ${elapsedSecStr}s · ${finalWPM} WPM · ${mistakes} ${errorLabel}${cleanTag}${breakdownStr}`;
+      `Completed in ${elapsedSecStr}s · ${finalWPM} WPM · ${mistakes} ${errorLabel}${cleanTag}${consistencyTag}${breakdownStr}${challengeOutcomeTag}`;
   } else {
     lastResultSummary =
-      `Test complete · ${finalWPM} WPM · ${mistakes} ${errorLabel}${cleanTag}${breakdownStr}`;
+      `Test complete · ${finalWPM} WPM · ${mistakes} ${errorLabel}${cleanTag}${consistencyTag}${breakdownStr}${challengeOutcomeTag}`;
   }
 
   if (resultEl) {
     resultEl.classList.remove('hidden');
     resultEl.textContent = lastResultSummary;
+  }
+
+  if (VaultAPI) {
+    const passageHash = VaultAPI.hashPassage(currentPassage);
+    if (vaultDB) {
+      vaultDB.saveSession({
+        timestamp: Date.now(),
+        wpm: finalWPM,
+        accuracy: finalAccuracy,
+        consistency: consistencyResult.score,
+        mistakes,
+        totalTyped,
+        correctTyped,
+        durationSec: Number((elapsedMs / 1000).toFixed(2)),
+        mode: activeChallenge ? 'challenge' : (timeLimit === 0 ? 'free-run' : `timed-${timeLimit}s`),
+        passageHash
+      }).catch(() => {});
+    }
+
+    const builtInIndex = passages.indexOf(currentPassage);
+    const finalFrames = challengeKeyframes.slice();
+    if (finalFrames.length === 0 || finalFrames[finalFrames.length - 1][0] < elapsedMs) {
+      finalFrames.push([elapsedMs, charIndex]);
+    }
+    lastCompletedChallengePayload = {
+      passageIndex: builtInIndex >= 0 ? builtInIndex : null,
+      passageText: builtInIndex >= 0 ? null : currentPassage,
+      passageHash,
+      durationMs: elapsedMs,
+      wpm: finalWPM,
+      accuracy: finalAccuracy,
+      consistency: consistencyResult.score,
+      keyframes: finalFrames
+    };
+    if (shareChallengeBtn) {
+      shareChallengeBtn.textContent = '⚡ Share Challenge';
+      shareChallengeBtn.classList.remove('hidden');
+    }
   }
 
   if (startTime) {
@@ -641,6 +792,7 @@ function resetTest(options = {}) {
     learningSessionCompleteHandler = null;
   }
   clearInterval(timer);
+  stopChallengeGhostLoop();
   clearTimeout(finishTimeout);
 finishTimeout = null;
 testState = 'READY';
@@ -650,6 +802,11 @@ testState = 'READY';
   clearTimeout(pasteResetTimeout);
   startTime = null;
   lastResultSummary = '';
+  keystrokeTimestamps = [];
+  challengeKeyframes = [];
+  lastKeyframeElapsed = -250;
+  lastCompletedChallengePayload = null;
+  challengeGhostIndex = activeChallenge ? 0 : -1;
   charIndex = 0;
   mistakes = 0;
   totalTyped = 0;
@@ -670,6 +827,7 @@ testState = 'READY';
   if (startBtn) startBtn.disabled = false;
   if (stopBtn) stopBtn.classList.add('hidden');
   if (replayBtn) replayBtn.classList.add('hidden');
+  if (shareChallengeBtn) shareChallengeBtn.classList.add('hidden');
   if (typeof closeReplayModal === 'function') closeReplayModal();
 }
 
@@ -1802,11 +1960,277 @@ if (typeof window !== 'undefined') window.addEventListener('keydown', (e) => {
     if (audioSettingsModal && !audioSettingsModal.classList.contains('hidden')) {
       closeAudioSettings();
     }
+    if (vaultModal && !vaultModal.classList.contains('hidden')) {
+      closeVaultModal();
+    }
   }
 });
 
 // Initialize Audio UI state on page load
 updateAudioUI();
+
+// --- Data Vault Modal & Peer Challenge Protocol (Issue #51) ---
+const vaultBtn = $('vault-btn');
+const vaultModal = $('vault-modal');
+const closeVaultBtn = $('close-vault-btn');
+const vaultEngineBadge = $('vault-engine-badge');
+const vaultFallbackNotice = $('vault-fallback-notice');
+const vaultTotalSessionsEl = $('vault-total-sessions');
+const vaultAvgWpmEl = $('vault-avg-wpm');
+const vaultAvgConsistencyEl = $('vault-avg-consistency');
+const vaultExportBtn = $('vault-export-btn');
+const vaultImportInput = $('vault-import-input');
+const vaultPurgeBtn = $('vault-purge-btn');
+const vaultPurgeConfirm = $('vault-purge-confirm');
+const vaultConfirmPurgeBtn = $('vault-confirm-purge-btn');
+const vaultCancelPurgeBtn = $('vault-cancel-purge-btn');
+const vaultFeedbackEl = $('vault-feedback');
+const vaultSessionsListEl = $('vault-sessions-list');
+
+function setVaultFeedback(message, isError = false) {
+  if (!vaultFeedbackEl) return;
+  vaultFeedbackEl.textContent = message;
+  vaultFeedbackEl.classList.remove('hidden', 'is-error', 'is-success');
+  vaultFeedbackEl.classList.add(isError ? 'is-error' : 'is-success');
+}
+
+async function refreshVaultModal() {
+  if (!vaultDB) return;
+  await vaultDB.init();
+  const status = vaultDB.getStatus();
+  const sessions = await vaultDB.getAllSessions();
+
+  if (vaultEngineBadge) {
+    vaultEngineBadge.textContent = status.usingFallback ? 'MEMORY FALLBACK' : 'INDEXEDDB';
+  }
+  if (vaultFallbackNotice) {
+    if (status.usingFallback) {
+      vaultFallbackNotice.textContent = `Non-blocking fallback active: ${status.fallbackReason} Sessions are kept for this tab only.`;
+      vaultFallbackNotice.classList.remove('hidden');
+    } else {
+      vaultFallbackNotice.classList.add('hidden');
+    }
+  }
+
+  const count = sessions.length;
+  const avgWpm = count > 0 ? Math.round(sessions.reduce((s, r) => s + r.wpm, 0) / count) : 0;
+  const avgConsistency = count > 0 ? Math.round(sessions.reduce((s, r) => s + r.consistency, 0) / count) : 100;
+
+  if (vaultTotalSessionsEl) vaultTotalSessionsEl.textContent = String(count);
+  if (vaultAvgWpmEl) vaultAvgWpmEl.textContent = String(avgWpm);
+  if (vaultAvgConsistencyEl) vaultAvgConsistencyEl.textContent = `${avgConsistency}%`;
+
+  if (vaultSessionsListEl) {
+    if (count === 0) {
+      vaultSessionsListEl.innerHTML = '<div class="vault-empty">No sessions recorded yet. Complete a typing test to save telemetry.</div>';
+    } else {
+      vaultSessionsListEl.innerHTML = sessions.slice(0, 15).map((s) => {
+        const dt = new Date(s.timestamp);
+        const dateLabel = Number.isNaN(dt.getTime()) ? 'Unknown' : dt.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        return `<div class="vault-session-row">
+          <span class="vault-session-mode">${escapeHTML(String(s.mode || 'timed').toUpperCase())}</span>
+          <span class="vault-session-stat"><strong>${s.wpm}</strong> WPM</span>
+          <span class="vault-session-stat">${s.accuracy}% ACC</span>
+          <span class="vault-session-stat">${s.consistency}% CONS</span>
+          <span class="vault-session-date">${escapeHTML(dateLabel)}</span>
+        </div>`;
+      }).join('');
+    }
+  }
+}
+
+function openVaultModal() {
+  if (!vaultModal) return;
+  vaultModal.classList.remove('hidden');
+  if (vaultPurgeConfirm) vaultPurgeConfirm.classList.add('hidden');
+  if (vaultFeedbackEl) vaultFeedbackEl.classList.add('hidden');
+  refreshVaultModal().catch(() => {});
+}
+
+function closeVaultModal() {
+  if (!vaultModal) return;
+  vaultModal.classList.add('hidden');
+  if (vaultPurgeConfirm) vaultPurgeConfirm.classList.add('hidden');
+}
+
+if (vaultBtn) vaultBtn.addEventListener('click', openVaultModal);
+if (closeVaultBtn) closeVaultBtn.addEventListener('click', closeVaultModal);
+if (vaultModal) {
+  vaultModal.addEventListener('click', (e) => {
+    if (e.target === vaultModal) closeVaultModal();
+  });
+}
+
+if (vaultExportBtn && VaultAPI && vaultDB) {
+  vaultExportBtn.addEventListener('click', async () => {
+    const sessions = await vaultDB.getAllSessions();
+    const jsonText = VaultAPI.exportVaultJSON(sessions);
+    const blob = new Blob([jsonText], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `keyrush-vault-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setVaultFeedback(`Exported ${sessions.length} session(s) to JSON.`);
+  });
+}
+
+if (vaultImportInput && VaultAPI && vaultDB) {
+  vaultImportInput.addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const validation = VaultAPI.validateImportJSON(text);
+      if (!validation.valid) {
+        setVaultFeedback(`Import rejected: ${validation.error}`, true);
+      } else {
+        const added = await vaultDB.importSessions(validation.sessions);
+        await refreshVaultModal();
+        setVaultFeedback(`Imported ${added} new session(s) (${validation.sessions.length} validated).`);
+      }
+    } catch (_err) {
+      setVaultFeedback('Failed to read import file.', true);
+    } finally {
+      vaultImportInput.value = '';
+    }
+  });
+}
+
+if (vaultPurgeBtn && vaultPurgeConfirm) {
+  vaultPurgeBtn.addEventListener('click', () => {
+    vaultPurgeConfirm.classList.remove('hidden');
+  });
+}
+if (vaultCancelPurgeBtn && vaultPurgeConfirm) {
+  vaultPurgeConfirm.classList.add('hidden');
+  vaultCancelPurgeBtn.addEventListener('click', () => {
+    vaultPurgeConfirm.classList.add('hidden');
+  });
+}
+if (vaultConfirmPurgeBtn && vaultDB) {
+  vaultConfirmPurgeBtn.addEventListener('click', async () => {
+    await vaultDB.clearSessions();
+    if (vaultPurgeConfirm) vaultPurgeConfirm.classList.add('hidden');
+    await refreshVaultModal();
+    setVaultFeedback('Vault cleared.');
+  });
+}
+
+function resolveChallengePassage(challenge) {
+  if (!challenge || !VaultAPI) return null;
+  if (typeof challenge.passageText === 'string' && challenge.passageText.length > 0) {
+    if (VaultAPI.hashPassage(challenge.passageText) === challenge.passageHash) {
+      return challenge.passageText;
+    }
+  }
+  if (Number.isInteger(challenge.passageIndex) && passages[challenge.passageIndex]) {
+    const candidate = passages[challenge.passageIndex];
+    if (VaultAPI.hashPassage(candidate) === challenge.passageHash) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function exitChallengeMode() {
+  activeChallenge = null;
+  challengeGhostIndex = -1;
+  stopChallengeGhostLoop();
+  if (challengeBannerEl) {
+    challengeBannerEl.classList.add('hidden');
+    challengeBannerEl.classList.remove('is-error');
+  }
+  if (isBrowser && window.location.hash.startsWith('#challenge=')) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  }
+  loadPassage();
+  resetTest();
+}
+
+function applyChallengeFromHash(hashStr) {
+  if (!VaultAPI || typeof hashStr !== 'string' || !hashStr.startsWith('#challenge=')) {
+    return false;
+  }
+  const decoded = VaultAPI.decodeChallengePayload(hashStr);
+  if (!decoded.valid) {
+    activeChallenge = null;
+    if (challengeBannerEl && challengeTargetTextEl && challengeSplitEl) {
+      challengeBannerEl.classList.remove('hidden');
+      challengeBannerEl.classList.add('is-error');
+      challengeTargetTextEl.textContent = `Invalid challenge link (${decoded.error}). Falling back to standard mode.`;
+      challengeSplitEl.textContent = 'FALLBACK';
+      challengeSplitEl.className = 'challenge-split pace-behind';
+    }
+    return false;
+  }
+
+  const resolvedPassage = resolveChallengePassage(decoded.challenge);
+  if (!resolvedPassage) {
+    activeChallenge = null;
+    if (challengeBannerEl && challengeTargetTextEl && challengeSplitEl) {
+      challengeBannerEl.classList.remove('hidden');
+      challengeBannerEl.classList.add('is-error');
+      challengeTargetTextEl.textContent = 'Challenge passage mismatch or corrupted payload. Falling back to standard mode.';
+      challengeSplitEl.textContent = 'FALLBACK';
+      challengeSplitEl.className = 'challenge-split pace-behind';
+    }
+    return false;
+  }
+
+  activeChallenge = Object.assign({}, decoded.challenge, { resolvedPassage });
+  if (challengeBannerEl && challengeTargetTextEl && challengeSplitEl) {
+    challengeBannerEl.classList.remove('hidden', 'is-error');
+    const targetSec = (activeChallenge.durationMs / 1000).toFixed(1);
+    challengeTargetTextEl.textContent = `Target: ${activeChallenge.wpm} WPM · ${targetSec}s · ${activeChallenge.accuracy}% acc`;
+    challengeSplitEl.textContent = 'READY TO RACE';
+    challengeSplitEl.className = 'challenge-split';
+  }
+  loadPassage();
+  resetTest();
+  return true;
+}
+
+if (exitChallengeBtn) {
+  exitChallengeBtn.addEventListener('click', exitChallengeMode);
+}
+
+if (shareChallengeBtn && VaultAPI) {
+  shareChallengeBtn.addEventListener('click', async () => {
+    if (!lastCompletedChallengePayload) return;
+    const hash = VaultAPI.encodeChallengePayload(lastCompletedChallengePayload);
+    if (!hash) return;
+    const shareUrl = `${window.location.origin}${window.location.pathname}${window.location.search}${hash}`;
+    history.replaceState(null, '', hash);
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        copied = true;
+      } catch (_err) {
+        copied = false;
+      }
+    }
+    shareChallengeBtn.textContent = copied ? '✓ Challenge URL Copied' : '✓ Challenge Hash Ready';
+  });
+}
+
+if (isBrowser) {
+  if (vaultDB) {
+    vaultDB.init().catch(() => {});
+  }
+  if (window.location.hash && window.location.hash.startsWith('#challenge=')) {
+    applyChallengeFromHash(window.location.hash);
+  }
+  window.addEventListener('hashchange', () => {
+    if (window.location.hash.startsWith('#challenge=')) {
+      applyChallengeFromHash(window.location.hash);
+    }
+  });
+}
 
 if (isBrowser) {
   window.BrokenKeyTyping = Object.freeze({
@@ -1870,6 +2294,10 @@ if (typeof module !== 'undefined' && module.exports) {
     countWords,
     validatePassage,
     CUSTOM_PRESETS,
-    isValidTxtFile
+    isValidTxtFile,
+    getCurrentConsistency,
+    vaultDB,
+    applyChallengeFromHash,
+    exitChallengeMode
   };
 }

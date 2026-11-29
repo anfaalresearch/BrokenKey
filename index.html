@@ -42,6 +42,7 @@
       <div class="stat"><span class="stat-label">Words / min</span><span id="wpm" class="stat-value">0</span></div>
       <div class="stat"><span class="stat-label">Accuracy</span><span id="accuracy" class="stat-value">100%</span></div>
       <div class="stat"><span class="stat-label">Errors</span><span id="mistakes" class="stat-value">0</span></div>
+      <div class="stat"><span class="stat-label">Consistency</span><span id="consistency" class="stat-value">100%</span></div>
       <div class="stat"><span class="stat-label">Personal best</span><span id="best" class="stat-value">0</span></div>
     </section>
 
@@ -66,8 +67,17 @@
           <button id="wpm-graph-btn" class="feature-btn" type="button">⌁ Live WPM graph <span class="soon">NEW</span></button>
           <button id="ghost-btn" class="ghost-btn" type="button">◉ Race a ghost <span class="soon">BETA</span></button>
           <button id="custom-passage-btn" class="feature-btn custom-feature-btn" type="button">✏ Custom passage <span class="soon">STUDIO</span></button>
+          <button id="vault-btn" class="feature-btn" type="button">⛁ Data Vault <span class="soon">IDB</span></button>
           <a id="learn-mode-link" class="feature-btn learn-mode-link" href="learn.html">⌘ Learn Mode <span class="soon">NEW</span></a>
         </div>
+      </div>
+      <div id="challenge-banner" class="challenge-banner hidden" role="status" aria-live="polite">
+        <div class="challenge-banner-info">
+          <span class="challenge-badge">PEER CHALLENGE</span>
+          <span id="challenge-target-text" class="challenge-target-text">Target: 0 WPM · 0.0s</span>
+          <span id="challenge-split" class="challenge-split">READY TO RACE</span>
+        </div>
+        <button id="exit-challenge-btn" class="icon-btn challenge-exit-btn" type="button">✕ Exit</button>
       </div>
       <div id="passage" class="passage" aria-label="Text to type"></div>
       <label class="sr-only" for="typing-input">Type the passage here</label>
@@ -80,6 +90,7 @@
         <button id="reset-btn" class="btn btn-secondary" type="button">↻ Reset</button>
         <button id="next-btn" class="btn btn-secondary" type="button">Next passage ↗</button>
         <button id="replay-btn" class="btn btn-replay hidden" type="button">▶ Watch Replay</button>
+        <button id="share-challenge-btn" class="btn btn-secondary hidden" type="button">⚡ Share Challenge</button>
       </div>
     </section>
     <section class="analytics-section" aria-label="Keystroke analytics and performance visualizations">
@@ -346,7 +357,63 @@
       </div>
     </div>
 
+    <!-- Data Vault & JSON Portability Modal (Issue #51) -->
+    <div id="vault-modal" class="custom-modal hidden" role="dialog" aria-modal="true" aria-labelledby="vault-modal-title">
+      <div class="custom-modal-card vault-modal-card">
+        <div class="custom-modal-header">
+          <div class="custom-title-group">
+            <span class="live-dot"></span>
+            <h3 id="vault-modal-title">KeyRush Data Vault</h3>
+            <span id="vault-engine-badge" class="badge live-badge">INDEXEDDB</span>
+          </div>
+          <button id="close-vault-btn" class="icon-btn" type="button" aria-label="Close data vault">✕ <span>Close</span></button>
+        </div>
+
+        <div id="vault-fallback-notice" class="vault-notice hidden" role="status"></div>
+
+        <div class="vault-summary-grid">
+          <div class="vault-summary-item">
+            <span class="vault-summary-label">Stored Sessions</span>
+            <span id="vault-total-sessions" class="vault-summary-val">0</span>
+          </div>
+          <div class="vault-summary-item">
+            <span class="vault-summary-label">Avg WPM</span>
+            <span id="vault-avg-wpm" class="vault-summary-val">0</span>
+          </div>
+          <div class="vault-summary-item">
+            <span class="vault-summary-label">Avg Consistency</span>
+            <span id="vault-avg-consistency" class="vault-summary-val">100%</span>
+          </div>
+        </div>
+
+        <div class="vault-actions-row">
+          <button id="vault-export-btn" class="btn btn-primary" type="button">↓ Export JSON</button>
+          <label for="vault-import-input" class="btn btn-secondary vault-import-label" tabindex="0">↑ Import JSON</label>
+          <input id="vault-import-input" type="file" accept=".json,application/json" class="sr-only" />
+          <button id="vault-purge-btn" class="btn btn-secondary vault-purge-btn" type="button">✕ Clear Vault</button>
+        </div>
+
+        <div id="vault-purge-confirm" class="vault-purge-confirm hidden">
+          <span>Delete all stored session history? This cannot be undone.</span>
+          <div class="vault-purge-actions">
+            <button id="vault-confirm-purge-btn" class="btn btn-primary" type="button">Confirm Purge</button>
+            <button id="vault-cancel-purge-btn" class="btn btn-secondary" type="button">Cancel</button>
+          </div>
+        </div>
+
+        <p id="vault-feedback" class="vault-feedback hidden" role="status"></p>
+
+        <div class="vault-history-wrap">
+          <div class="vault-history-header">RECENT SESSIONS</div>
+          <div id="vault-sessions-list" class="vault-sessions-list">
+            <div class="vault-empty">No sessions recorded yet. Complete a typing test to save telemetry.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
   </main>
+  <script src="vault-consistency.js"></script>
   <script src="script.js"></script>
   <script src="assets/ui-kit.min.js" defer></script>
 </body>
